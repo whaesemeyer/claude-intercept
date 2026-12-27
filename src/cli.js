@@ -121,6 +121,24 @@ async function inspectInstance() {
   return { running: false, stalePid: true };
 }
 
+// SIGKILL, power loss or a crash skip shutdown(), which leaves the system proxy
+// pointing at a port nobody serves and every proxy-aware app offline. The next
+// command repairs it. disable() only touches settings Intercept recorded as its
+// own and that still point at its port. Returns whether anything was restored.
+function restoreAbandonedProxy(state) {
+  if (state.running || state.unverified) return false;
+  try {
+    const result = require('./system_proxy').disable();
+    if (result.error) console.error(chalk.yellow(`  Could not restore the system proxy: ${result.error}`));
+    return !!result.deactivated?.length;
+  } catch (err) {
+    console.error(chalk.yellow(`  Could not restore the system proxy: ${err.message}`));
+    return false;
+  }
+}
+
+const RESTORED = '  Restored the system proxy a previous instance left behind.';
+
 function validToken(given, expected) {
   if (typeof given !== 'string' || !/^[0-9a-f]{64}$/.test(given)) return false;
   return timingSafeEqual(Buffer.from(given, 'hex'), Buffer.from(expected, 'hex'));
@@ -235,6 +253,7 @@ async function startIntercept({ proxyPort, uiPort, open: autoOpen, lan = false }
     return;
   }
   if (existing.unverified) throw new Error('An unverified PID file exists; inspect it before starting another instance');
+  if (restoreAbandonedProxy(existing)) console.log(chalk.green(RESTORED));
 
   console.log(chalk.bold.blue('\n  Claude Intercept\n'));
 
@@ -289,6 +308,7 @@ async function startIntercept({ proxyPort, uiPort, open: autoOpen, lan = false }
   // Graceful shutdown
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  process.on('SIGHUP', shutdown); // the terminal was closed
 }
 
 function shutdown() {
@@ -335,6 +355,7 @@ async function startDaemon({ proxyPort, uiPort, open, lan = false }) {
     return;
   }
   if (existing.unverified) throw new Error('An unverified PID file exists; inspect it before starting another instance');
+  if (restoreAbandonedProxy(existing)) console.log(chalk.green(RESTORED));
 
   const captureDir = path.dirname(LOG_FILE);
   fs.mkdirSync(captureDir, { recursive: true, mode: 0o700 });
@@ -440,6 +461,7 @@ program
         process.exitCode = 1;
         return;
       }
+      if (restoreAbandonedProxy(state)) console.log(chalk.green(RESTORED));
       console.log(chalk.yellow('  No running instance found.'));
       return;
     }
@@ -458,6 +480,7 @@ async function readStatus() {
   const state = await inspectInstance();
   if (!state.running) {
     return { running: false, pid: state.pid || null, stats: null,
+      ...(restoreAbandonedProxy(state) ? { systemProxyRestored: true } : {}),
       ...(state.stalePid ? { stalePid: true } : {}),
       ...(state.unverified ? { unverifiedPid: true } : {}) };
   }
@@ -480,6 +503,7 @@ program
       process.stdout.write(JSON.stringify(s, null, 2) + '\n');
       return;
     }
+    if (s.systemProxyRestored) console.log(chalk.green(RESTORED));
     if (s.running) {
       console.log(chalk.green(`  ✓ Running (PID ${s.pid})`));
       if (s.stats) {
