@@ -217,3 +217,75 @@ test('proxy off reports ownership refusal as a command failure', t => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /unverified owner/);
 });
+
+// Records every disable() call, and owns a proxy until the first one.
+function proxyFixture(root) {
+  const log = path.join(root, 'disabled.log');
+  fs.writeFileSync(path.join(root, 'src/system_proxy.js'), `
+    const fs = require('node:fs');
+    module.exports = { disable(options = {}) {
+      const first = !fs.existsSync(${JSON.stringify(log)});
+      fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(options) + '\\n');
+      return { deactivated: first ? ['Wi-Fi'] : [] };
+    } };
+  `);
+  return () => fs.existsSync(log)
+    ? fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+}
+
+async function killed(t, signal) {
+  const f = fixture(t);
+  const calls = proxyFixture(f.root);
+  assert.equal(run(f.cli, f.env, ['start', '--daemon', '--no-open']).status, 0);
+  const record = JSON.parse(fs.readFileSync(f.pidFile, 'utf8'));
+  f.own(record.pid);
+  fs.rmSync(path.join(f.root, 'disabled.log'), { force: true }); // start checks too
+  process.kill(record.pid, signal);
+  await waitFor(() => { try { process.kill(record.pid, 0); return false; } catch { return true; } });
+  return { ...f, calls, record };
+}
+
+test('closing the terminal restores the system proxy', { skip: process.platform === 'win32' }, async t => {
+  const { calls, record, pidFile } = await killed(t, 'SIGHUP');
+  assert.deepEqual(calls(), [{ ownerId: record.token }]);
+  assert.equal(fs.existsSync(pidFile), false);
+});
+
+for (const command of [['stop'], ['status'], ['status', '--json'], ['start', '--daemon', '--no-open']]) {
+  test(`${command.join(' ')} restores the system proxy a killed instance left behind`,
+    { skip: process.platform === 'win32' }, async t => {
+      const { cli, env, calls, pidFile, own } = await killed(t, 'SIGKILL');
+      assert.deepEqual(calls(), [], 'a killed process cannot clean up');
+      const result = run(cli, env, command);
+      assert.equal(result.status, 0, result.stderr);
+      // No owner filter: whoever set it is gone, and disable() itself only
+      // touches settings that Intercept recorded as its own.
+      assert.deepEqual(calls()[0], {});
+      if (command.includes('--json')) {
+        assert.equal(JSON.parse(result.stdout).systemProxyRestored, true);
+      } else {
+        assert.match(result.stdout, /Restored the system proxy/);
+      }
+      if (command[0] === 'start') {
+        own(JSON.parse(fs.readFileSync(pidFile, 'utf8')).pid);
+        assert.equal(run(cli, env, ['stop']).status, 0);
+      }
+    });
+}
+
+test('a running or unverified instance keeps its system proxy', async t => {
+  const { root, cli, env, pidFile, own } = fixture(t);
+  const calls = proxyFixture(root);
+  fs.writeFileSync(pidFile, String(process.pid));
+  run(cli, env, ['status']);
+  run(cli, env, ['stop']);
+  fs.unlinkSync(pidFile);
+  assert.equal(run(cli, env, ['start', '--daemon', '--no-open']).status, 0);
+  own(JSON.parse(fs.readFileSync(pidFile, 'utf8')).pid);
+  // Starting with no record left behind also checks, in case the PID file was
+  // cleared before the proxy could be restored.
+  const before = calls().length;
+  run(cli, env, ['status']);
+  assert.equal(calls().length, before);
+  assert.equal(run(cli, env, ['stop']).status, 0);
+});
